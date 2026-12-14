@@ -1,0 +1,126 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+env:
+  REGISTRY: ${{ vars.REGISTRY }}
+  DEPLOY_REPO: ${{ vars.DEPLOY_REPO }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container:
+      # The Go image has no Node, which actions/checkout needs. The runner image
+      # has Node/git/docker; setup-go provides the exact Go toolchain.
+      image: mirror.gcr.io/catthehacker/ubuntu:act-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Test
+        run: go test ./...
+      - name: Vet
+        run: go vet ./...
+
+  build-and-deploy:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    container:
+      # The runner already injects the Docker socket; mounting it again here
+      # produces "Duplicate mount point: /var/run/docker.sock".
+      image: mirror.gcr.io/catthehacker/ubuntu:act-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute version
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="${GITHUB_SHA::7}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/}"
+            image_tag="${version}-${sha}"
+          else
+            version="0.0.0-main.${sha}"
+            image_tag="${sha}"
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=${image_tag}" >> "$GITHUB_ENV"
+
+      - name: Build and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build \
+            --build-arg VERSION="${VERSION}" \
+            --build-arg COMMIT="${GITHUB_SHA::7}" \
+            -t "${REGISTRY}/lab/orders-api:${IMAGE_TAG}" .
+          docker push "${REGISTRY}/lab/orders-api:${IMAGE_TAG}"
+
+          docker build -t "${REGISTRY}/lab/orders-web:${IMAGE_TAG}" web
+          docker push "${REGISTRY}/lab/orders-web:${IMAGE_TAG}"
+
+      - name: Open deploy promotion PR
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! command -v yq >/dev/null 2>&1; then
+            wget -qO /usr/local/bin/yq \
+              https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+            chmod +x /usr/local/bin/yq
+          fi
+
+          repo="${DEPLOY_REPO#http://}"
+          rm -rf /tmp/orders-deploy
+          git clone "http://oauth2:${DEPLOY_TOKEN}@${repo}" /tmp/orders-deploy
+          cd /tmp/orders-deploy
+
+          yq -i '.image.tag = strenv(IMAGE_TAG)' charts/orders-api/values.yaml
+          yq -i '.image.tag = strenv(IMAGE_TAG)' charts/orders-web/values.yaml
+          git config user.email "ci@lab.local"
+          git config user.name "lab-ci"
+          git add charts/orders-api/values.yaml charts/orders-web/values.yaml
+
+          if git diff --cached --quiet; then
+            echo "image tags unchanged; nothing to deploy"
+            exit 0
+          fi
+
+          branch="deploy/${IMAGE_TAG}"
+          git checkout -b "$branch"
+          git commit -m "deploy orders-api and orders-web ${IMAGE_TAG} [skip ci]"
+          git push -u origin "$branch"
+
+          host="${repo%%/*}"
+          api="http://${host}/api/v1/repos/lab/orders-deploy"
+          server="${GITHUB_SERVER_URL:-http://127.0.0.1:3000}"
+          slug="${GITHUB_REPOSITORY:-lab/orders-api}"
+          run_id="${GITHUB_RUN_ID:-0}"
+          title="Deploy ${IMAGE_TAG}"
+          body="Promotion PR for ${IMAGE_TAG}. Source run: ${server}/${slug}/actions/runs/${run_id}"
+          printf '{"head":"%s","base":"main","title":"%s","body":"%s"}\n' \
+            "$branch" "$title" "$body" > /tmp/pr.json
+
+          code="$(curl -s -o /tmp/pr.out -w '%{http_code}' \
+            -X POST "${api}/pulls" \
+            -H "Authorization: token ${DEPLOY_TOKEN}" \
+            -H 'Content-Type: application/json' \
+            -d @/tmp/pr.json)"
+          if [[ "$code" == "201" ]]; then
+            echo "opened promotion PR for ${branch}"
+          elif [[ "$code" == "409" ]]; then
+            echo "promotion PR for ${branch} already exists"
+          else
+            cat /tmp/pr.out
+            exit 1
+          fi
